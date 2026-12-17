@@ -6,6 +6,31 @@ const json = (data, status = 200) =>
 const store = () => getStore({ name: "memos", consistency: "strong" });
 const YY = /^\d{2}$/;
 
+// Google Sheet sync: Apps Script web app in rpa.rubberpsu@gmail.com (see apps-script/Code.gs).
+// Only {yy, n} is sent; the script reads the record back from this API itself.
+const SHEET_HOOK =
+  "https://script.google.com/macros/s/AKfycbxX5QbbtDrt5YZCzB6X2d89hydC0QVBTCeIgVJIscmjHV416dwIm3gLivkuN_SrT3zz/exec";
+
+function syncSheet(context, yy, n) {
+  const url = (globalThis.Netlify && Netlify.env.get("GSHEET_WEBHOOK_URL")) || SHEET_HOOK;
+  if (!/^https:\/\//.test(url)) return Promise.resolve();
+  const job = fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "text/plain;charset=utf-8" },
+    body: JSON.stringify({ yy, n }),
+    redirect: "follow",
+    signal: AbortSignal.timeout(50000),
+  })
+    .then((r) => r.text())
+    .then((t) => console.log(`sheet sync ${yy}-${n}: ${t.slice(0, 200)}`))
+    .catch((e) => console.error(`sheet sync ${yy}-${n} failed: ${e && e.message}`));
+  if (context && typeof context.waitUntil === "function") {
+    context.waitUntil(job);
+    return Promise.resolve();
+  }
+  return job;
+}
+
 async function listYear(s, yy) {
   const { blobs } = await s.list({ prefix: `${yy}/` });
   const items = await Promise.all(blobs.map((b) => s.get(b.key, { type: "json" })));
@@ -23,7 +48,7 @@ function clean(record) {
   };
 }
 
-export default async (req) => {
+export default async (req, context) => {
   const s = store();
   const url = new URL(req.url);
   try {
@@ -51,7 +76,10 @@ export default async (req) => {
       for (let tries = 0; tries < 30; tries++, n++) {
         const now = new Date().toISOString();
         const { modified } = await s.setJSON(`${yy}/${n}`, { ...rec, yy, n, createdAt: now, updatedAt: now }, { onlyIfNew: true });
-        if (modified) return json({ n });
+        if (modified) {
+          await syncSheet(context, yy, n);
+          return json({ n });
+        }
         if (fixed) return json({ error: `เลข ${yy}-${n} ถูกใช้ไปแล้ว ดูในทะเบียนด้านขวา` }, 409);
       }
       return json({ error: "จองเลขไม่สำเร็จ กรุณาลองใหม่" }, 503);
@@ -64,6 +92,7 @@ export default async (req) => {
       const existing = await s.get(key, { type: "json" });
       if (!existing) return json({ error: `ไม่พบหนังสือเลข ${yy}-${n}` }, 404);
       await s.setJSON(key, { ...existing, ...rec, yy, n, updatedAt: new Date().toISOString() });
+      await syncSheet(context, yy, n);
       return json({ n });
     }
     return json({ error: "method not allowed" }, 405);
